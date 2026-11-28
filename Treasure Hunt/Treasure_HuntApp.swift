@@ -7,9 +7,12 @@ import SwiftUI
 
 @main
 struct Treasure_HuntApp: App {
+    @StateObject private var store = HuntStore()
+
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            HomeView()
+                .environmentObject(store)
         }
     }
 }

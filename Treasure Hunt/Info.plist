@@ -19,6 +19,10 @@
 		<integer>1</integer>
 		<integer>2</integer>
 	</array>
+	<key>NSCameraUsageDescription</key>
+	<string>Treasure Hunt uses the camera to show clues and the treasure chest floating in the real world.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Treasure Hunt needs your location to remember where each clue was hidden, and to guide the seeker to it.</string>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UISupportedInterfaceOrientations~ipad</key>
