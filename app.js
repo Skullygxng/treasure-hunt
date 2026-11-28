@@ -14,7 +14,7 @@
    ============================================================ */
 
 const STORE_KEY = 'treasure-hunt.kids.v1';
-const BUILD = '5';
+const BUILD = '6';
 
 const METERS_PER_DEGREE_LATITUDE = 111132;
 const EYE_HEIGHT = 1.4;
@@ -412,7 +412,21 @@ function stopWatches() {
 }
 
 function startCamera() {
-  if (cameraStream || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
+  if (cameraStream || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    window.setTimeout(function () {
+      if (live.cameraReady) return;
+      const hint = document.getElementById('camera-hint');
+      if (hint) hint.classList.add('visible');
+    }, 2500);
+    return;
+  }
+
+  // If the camera never arrives, say so rather than showing a black square.
+  window.setTimeout(function () {
+    if (live.cameraReady) return;
+    const hint = document.getElementById('camera-hint');
+    if (hint) hint.classList.add('visible');
+  }, 2500);
 
   navigator.mediaDevices.getUserMedia({
     video: { facingMode: { ideal: 'environment' } },
@@ -651,7 +665,7 @@ function hideView(hunt) {
     + '</button>'
     + '</div>'
     + '<div class="footer">'
-    + '<button class="big-btn go" data-action="start-find"' + (isReady(hunt) ? '' : ' disabled') + '>'
+    + '<button class="big-btn go" data-action="start-find">'
     + '<span class="big-btn-icon">▶️</span>Let\'s find it!'
     + '</button>'
     + '</div>'
@@ -776,14 +790,8 @@ function updateSeek(time) {
   const nearest = nearestTarget(targets, position);
 
   if (seekRefs.banner) {
-    let message = '';
-    if (!position) {
-      message = 'No location yet — tap for help.';
-    } else if (live.heading === null && !hunt.practiceOrigin) {
-      message = 'Walk until the ring turns hot.';
-    } else if (!live.position && hunt.practiceOrigin) {
-      message = 'Practice game — no location here.';
-    }
+    // Nothing to say while the game is playable: a child cannot read it anyway.
+    const message = position ? '' : 'No location yet — a grown-up can tap here.';
     seekRefs.banner.textContent = message;
     seekRefs.banner.classList.toggle('visible', message !== '');
   }
@@ -931,11 +939,20 @@ function placeDraft() {
 }
 
 function placeFromScreen() {
-  if (live.position) {
-    placeDraft();
+  if (!live.position && (live.locationState === 'denied' || live.locationState === 'unsupported')) {
+    openNoFixSheet();
     return;
   }
-  openNoFixSheet();
+  placeDraft();
+}
+
+function openNeedMoreSheet() {
+  openModal('<div class="sheet">'
+    + '<div class="sheet-emoji">🎁</div>'
+    + '<div class="sheet-eyebrow">Not yet</div>'
+    + '<p class="sheet-riddle" style="font-size:19px;font-weight:600">Hide at least one picture and the treasure.</p>'
+    + '<button class="btn gold" data-action="close-modal">OK</button>'
+    + '</div>');
 }
 
 function openNoFixSheet() {
@@ -1060,8 +1077,7 @@ function createPracticeHunt() {
 
   const samples = [
     { emoji: '🧸', word: 'teddy', north: 2, east: 0.6 },
-    { emoji: '⚽️', word: 'ball', north: 4, east: 1.4 },
-    { emoji: '🍎', word: 'apple', north: 6, east: 0.3 }
+    { emoji: '⚽️', word: 'ball', north: 4, east: 1.4 }
   ];
 
   const clues = samples.map(function (sample) {
@@ -1234,9 +1250,16 @@ function handleAction(action, dataset) {
       placeDraft();
       break;
 
-    case 'start-find':
-      if (state.huntId) startFinding(huntById(state.huntId) || null);
+    case 'start-find': {
+      const hunt = huntById(state.huntId);
+      if (!hunt) break;
+      if (!isReady(hunt)) {
+        openNeedMoreSheet();
+        break;
+      }
+      startFinding(hunt);
       break;
+    }
 
     case 'collect':
       collect();
