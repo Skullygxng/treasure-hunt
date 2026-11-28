@@ -14,7 +14,7 @@
    ============================================================ */
 
 const STORE_KEY = 'treasure-hunt.kids.v1';
-const BUILD = '7';
+const BUILD = '8';
 
 const METERS_PER_DEGREE_LATITUDE = 111132;
 const EYE_HEIGHT = 1.4;
@@ -443,6 +443,7 @@ function startCamera() {
     video.srcObject = stream;
     video.muted = true;
     video.setAttribute('playsinline', '');
+    video.classList.add('live');
     const playing = video.play();
     if (playing && typeof playing.catch === 'function') playing.catch(function () {});
     live.cameraReady = true;
@@ -1212,6 +1213,8 @@ function nextFromFound() {
 
 function playAgain() {
   const hunt = huntById(state.huntId);
+  practiceWalk = 0;
+
   if (!hunt) {
     state.screen = 'home';
     render();
@@ -1360,6 +1363,9 @@ document.addEventListener('click', function (event) {
 
   const action = target.getAttribute('data-action');
   if (!action) return;
+
+  // iOS only shows the compass prompt inside a tap, so ask before anything else.
+  if (action === 'find' || action === 'start-find') requestOrientation();
 
   handleAction(action, {
     id: target.getAttribute('data-id'),
