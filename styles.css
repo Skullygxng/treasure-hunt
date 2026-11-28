@@ -466,6 +466,25 @@ button {
   transition: transform 0.1s linear;
 }
 
+.compass-chip {
+  position: absolute;
+  left: 50%;
+  top: calc(env(safe-area-inset-top) + 168px);
+  transform: translateX(-50%);
+  width: 56px;
+  height: 56px;
+  display: none;
+  place-items: center;
+  border: 2px solid rgba(242, 193, 81, 0.6);
+  border-radius: 50%;
+  background: rgba(9, 18, 36, 0.85);
+  font-size: 24px;
+}
+
+.compass-chip.visible {
+  display: grid;
+}
+
 /* ---------- tap the picture ---------- */
 
 .collect {
@@ -486,6 +505,22 @@ button {
 .collect-picture {
   font-size: 84px;
   line-height: 1;
+}
+
+.collect.warmth-0 {
+  border-color: #4a7fb5;
+}
+
+.collect.warmth-1 {
+  border-color: var(--sky);
+}
+
+.collect.warmth-2 {
+  border-color: #ffa63d;
+}
+
+.collect.warmth-3 {
+  border-color: var(--coral);
 }
 
 .collect.ready {

@@ -14,7 +14,7 @@
    ============================================================ */
 
 const STORE_KEY = 'treasure-hunt.kids.v1';
-const BUILD = '6';
+const BUILD = '7';
 
 const METERS_PER_DEGREE_LATITUDE = 111132;
 const EYE_HEIGHT = 1.4;
@@ -45,6 +45,7 @@ let lastTargetId = null;
 let lastWarmLevel = 0;
 let lastWarmTime = 0;
 
+let practiceWalk = 0;
 let seekRaf = null;
 let seekRefs = null;
 let placeRaf = null;
@@ -273,10 +274,11 @@ function warmth(distance, radius) {
   return 0;
 }
 
-/// A loose fix gets a wider ring, so a coarse fix is still playable.
+/// A loose fix gets a slightly wider ring, but never so wide that a picture can
+/// be collected from across a garden.
 function revealRadius(position) {
   const accuracy = position && position.accuracy ? position.accuracy : 10;
-  return Math.max(12, Math.min(40, accuracy + 10));
+  return Math.max(6, Math.min(15, accuracy + 3));
 }
 
 /* ---------- sensors ---------- */
@@ -500,15 +502,16 @@ function diagnosticsText() {
 
 /* ---------- where the child is ---------- */
 
-/// The real position, or — in a practice hunt with no GPS — a stand-in a few
-/// metres before the first picture, so the game can be played anywhere.
+/// The real position, or — in a practice game with no GPS — a stand-in that
+/// starts across the garden and walks closer each time the ring is tapped.
 function seekPosition() {
   if (live.position) return live.position;
 
   const hunt = state.huntId ? huntById(state.huntId) : null;
   if (hunt && hunt.practiceOrigin) {
+    const metres = Math.max(0, 12 - practiceWalk);
     return {
-      lat: hunt.practiceOrigin.lat - 4 / METERS_PER_DEGREE_LATITUDE,
+      lat: hunt.practiceOrigin.lat - metres / METERS_PER_DEGREE_LATITUDE,
       lon: hunt.practiceOrigin.lon,
       accuracy: 4
     };
@@ -698,19 +701,25 @@ function placeView() {
 function seekView(hunt) {
   const done = foundCount(hunt) + (hunt.treasure && hunt.treasure.isOpened ? 1 : 0);
   const total = hunt.clues.length + 1;
+  const practice = !!hunt.practiceOrigin && !live.position;
+
+  const kiteOpen = practice
+    ? '<button class="kite" id="kite" data-action="practice-walk">'
+    : '<div class="kite" id="kite">';
+  const kiteClose = practice ? '</button>' : '</div>';
 
   return '<div class="seek">'
     + '<video id="camera" class="camera" playsinline muted autoplay></video>'
     + '<div class="camera-hint" id="camera-hint">No camera here — follow the ring.</div>'
     + '<div class="stage">'
-    + '<div class="kite" id="kite">'
+    + kiteOpen
     + '<div class="kite-ring" id="kite-ring"></div>'
     + '<div class="kite-arrow" id="kite-arrow">'
     + '<svg viewBox="0 0 24 24" width="92" height="92" aria-hidden="true">'
     + '<path d="M12 2.4 20 21 12 16.6 4 21 Z" fill="#f2c151"/>'
     + '</svg>'
     + '</div>'
-    + '</div>'
+    + kiteClose
     + '</div>'
     + '<div class="topbar clean">'
     + '<button class="round-btn" data-action="go-home">‹</button>'
@@ -718,6 +727,7 @@ function seekView(hunt) {
     + '<span class="round-btn ghost"></span>'
     + '</div>'
     + '<button class="sensor-banner" id="seek-banner" data-action="sensor-help"></button>'
+    + '<button class="compass-chip" id="compass-chip" data-action="sensor-help">🧭</button>'
     + '<div class="seek-bottom">'
     + '<button class="collect" id="collect" data-action="collect">'
     + '<span class="collect-picture" id="collect-picture">🧸</span>'
@@ -759,7 +769,8 @@ function buildSeekRefs() {
     arrow: document.getElementById('kite-arrow'),
     collect: document.getElementById('collect'),
     picture: document.getElementById('collect-picture'),
-    banner: document.getElementById('seek-banner')
+    banner: document.getElementById('seek-banner'),
+    compass: document.getElementById('compass-chip')
   };
 }
 
@@ -790,8 +801,12 @@ function updateSeek(time) {
   const nearest = nearestTarget(targets, position);
 
   if (seekRefs.banner) {
-    // Nothing to say while the game is playable: a child cannot read it anyway.
-    const message = position ? '' : 'No location yet — a grown-up can tap here.';
+    let message = '';
+    if (hunt.practiceOrigin && !live.position) {
+      message = 'Practice game — tap the ring to walk closer.';
+    } else if (!position) {
+      message = 'No location yet — a grown-up can tap here.';
+    }
     seekRefs.banner.textContent = message;
     seekRefs.banner.classList.toggle('visible', message !== '');
   }
@@ -803,18 +818,28 @@ function updateSeek(time) {
 
   if (seekRefs.picture) seekRefs.picture.textContent = nearest.target.emoji;
 
-  if (seekRefs.ring) {
-    seekRefs.ring.className = 'kite-ring warmth-' + warm;
+  // The ring is always there, so the child can watch it grow hot.
+  if (seekRefs.kite) seekRefs.kite.classList.add('visible');
+  if (seekRefs.ring) seekRefs.ring.className = 'kite-ring warmth-' + warm;
+
+  // The arrow only turns when the compass knows north; otherwise it stays hidden
+  // rather than lying about the way.
+  const showArrow = live.heading !== null && nearest.distance > radius;
+  if (seekRefs.arrow) {
+    seekRefs.arrow.style.display = showArrow ? 'grid' : 'none';
+    if (showArrow) {
+      const turn = normalizeDegrees(nearest.bearing - live.heading);
+      seekRefs.arrow.style.transform = 'rotate(' + turn.toFixed(1) + 'deg)';
+    }
   }
 
-  const showArrow = nearest.distance > radius;
-  if (seekRefs.kite) seekRefs.kite.classList.toggle('visible', showArrow);
-  if (seekRefs.arrow && live.heading !== null) {
-    seekRefs.arrow.style.transform = 'rotate(' + normalizeDegrees(nearest.bearing - live.heading).toFixed(1) + 'deg)';
+  if (seekRefs.compass) {
+    seekRefs.compass.classList.toggle('visible', live.heading === null);
   }
 
   if (seekRefs.collect) {
-    seekRefs.collect.classList.toggle('ready', nearest.distance <= radius);
+    const close = nearest.distance <= radius;
+    seekRefs.collect.className = 'collect warmth-' + warm + (close ? ' ready' : '');
   }
 
   if (lastTargetId !== nearest.target.id) {
@@ -1043,7 +1068,6 @@ function hideNew() {
   saveHunts();
   state.huntId = hunt.id;
   state.screen = 'hide';
-  requestOrientation();
   startLocation();
   render();
 }
@@ -1062,6 +1086,7 @@ function find() {
 function startFinding(hunt) {
   if (!hunt) return;
   state.huntId = hunt.id;
+  practiceWalk = 0;
   if (isComplete(hunt)) resetHunt(hunt);
   if (!hunt.startedAt) hunt.startedAt = Date.now();
   saveHunts();
@@ -1131,6 +1156,12 @@ function collect() {
   if (!nearest) return;
 
   if (nearest.distance > revealRadius(position)) {
+    // In a practice game there is nowhere to walk, so the picture walks you closer.
+    if (hunt.practiceOrigin && !live.position) {
+      practiceWalk = Math.min(14, practiceWalk + 4);
+      speak('Warmer');
+      return;
+    }
     speak('Walk closer!');
     return;
   }
@@ -1260,6 +1291,12 @@ function handleAction(action, dataset) {
       startFinding(hunt);
       break;
     }
+
+    case 'practice-walk':
+      if (live.position) break;
+      practiceWalk = Math.min(14, practiceWalk + 4);
+      speak('Warmer');
+      break;
 
     case 'collect':
       collect();
