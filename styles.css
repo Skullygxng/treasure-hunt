@@ -197,6 +197,7 @@ button {
   flex-direction: column;
   align-items: center;
   gap: 8px;
+  min-width: 132px;
   padding: 12px 16px;
   border: 2px solid rgba(255, 255, 255, 0.1);
   border-radius: 24px;
@@ -319,7 +320,7 @@ button {
 
 .camera-hint {
   position: absolute;
-  top: calc(env(safe-area-inset-top) + 118px);
+  bottom: calc(env(safe-area-inset-bottom) + 212px);
   left: 16px;
   right: 16px;
   padding: 10px 14px;
@@ -451,9 +452,8 @@ button {
 
 .compass-chip {
   position: absolute;
-  left: 50%;
-  top: calc(env(safe-area-inset-top) + 168px);
-  transform: translateX(-50%);
+  left: 20px;
+  bottom: calc(env(safe-area-inset-bottom) + 236px);
   width: 56px;
   height: 56px;
   display: none;

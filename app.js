@@ -14,7 +14,7 @@
    ============================================================ */
 
 const STORE_KEY = 'treasure-hunt.kids.v1';
-const BUILD = '9';
+const BUILD = '10';
 
 const METERS_PER_DEGREE_LATITUDE = 111132;
 const EYE_HEIGHT = 1.4;
@@ -510,7 +510,8 @@ function seekPosition() {
 
   const hunt = state.huntId ? huntById(state.huntId) : null;
   if (hunt && hunt.practiceOrigin) {
-    const metres = Math.max(0, 12 - practiceWalk);
+    // Can walk past the start spot, so a trail of several pictures is playable.
+    const metres = 12 - practiceWalk;
     return {
       lat: hunt.practiceOrigin.lat - metres / METERS_PER_DEGREE_LATITUDE,
       lon: hunt.practiceOrigin.lon,
@@ -614,7 +615,7 @@ function render() {
 /* ---------- views ---------- */
 
 function homeView() {
-  const ready = hunts.filter(function (hunt) { return isReady(hunt) && !isComplete(hunt); });
+  const ready = hunts.filter(function (hunt) { return isReady(hunt); }).slice(0, 3);
   const cards = ready.length > 1
     ? '<div class="hunt-cards">' + ready.map(function (hunt) {
       const picture = hunt.clues[0] ? hunt.clues[0].emoji : '🎁';
@@ -1147,7 +1148,7 @@ function collect() {
   if (nearest.distance > revealRadius(position)) {
     // In a practice game there is nowhere to walk, so the picture walks you closer.
     if (hunt.practiceOrigin && !live.position) {
-      practiceWalk = Math.min(14, practiceWalk + 4);
+      practiceWalk = Math.min(40, practiceWalk + 4);
       speak('Warmer');
       return;
     }
