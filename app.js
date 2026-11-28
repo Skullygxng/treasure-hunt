@@ -1,50 +1,54 @@
 'use strict';
 
 /* ============================================================
-   Treasure Hunt — one player hides clues in the real world,
-   the other follows the camera, the compass and a distance
-   readout to find them.
+   Treasure Hunt — a game for children aged 3 to 6.
 
-   Everything is pinned to a real coordinate: the hider records
-   the spot with the browser's location, and the seeker's screen
-   projects each coordinate onto the camera view using the
-   compass heading and the phone's tilt. No AR runtime, no
-   pre-scanned map, so it works in any street, park or room.
+   Two big buttons: FIND IT and HIDE IT.
+   Pictures instead of riddles. No reading, no typing.
+   The phone talks, and a ring grows from cold to hot as the
+   child walks towards the next picture.
+
+   Clues are real coordinates: the hider pins each picture where
+   they stand (or points the camera at it), and the seeker's
+   phone measures the distance and bearing back to it.
    ============================================================ */
 
-/* ---------- storage ---------- */
+const STORE_KEY = 'treasure-hunt.kids.v1';
+const BUILD = '5';
 
-const STORE_KEY = 'treasure-hunt.v1';
-const BUILD = '4';
-const EMOJIS = [
-  '🗝️', '🔍', '🧭', '💎', '🪙', '🏴‍☠️',
-  '🗺️', '📜', '🕯️', '🔮', '🐾', '🍀',
-  '🎁', '🕵️', '🐚', '⭐️', '🌙', '🦜',
-  '🪝', '⚱️', '🥾', '🧿', '🌿', '🫙'
+const METERS_PER_DEGREE_LATITUDE = 111132;
+const EYE_HEIGHT = 1.4;
+const MAX_AIM_DISTANCE = 12;
+const PRACTICE_ORIGIN = { lat: 51.5007, lon: -0.1246 };
+
+const PICTURES = [
+  { emoji: '🧸', word: 'teddy' },
+  { emoji: '⚽️', word: 'ball' },
+  { emoji: '🍎', word: 'apple' },
+  { emoji: '🪁', word: 'kite' },
+  { emoji: '🐶', word: 'puppy' },
+  { emoji: '🚗', word: 'car' },
+  { emoji: '🌸', word: 'flower' },
+  { emoji: '🎈', word: 'balloon' }
 ];
 
 const app = document.getElementById('app');
 const modalEl = document.getElementById('modal');
 
-const state = {
-  screen: 'home',
-  huntId: null
-};
-
-const draft = {
-  kind: 'clue',
-  emoji: '🗝️',
-  riddle: '',
-  message: ''
-};
+const state = { screen: 'home', huntId: null };
+const draft = { kind: 'picture', emoji: '🧸', word: 'teddy' };
 
 let hunts = loadHunts();
-let pageTimer = null;
+let muted = loadMuted();
+let lastSaid = '';
+let lastTargetId = null;
+let lastWarmLevel = 0;
+let lastWarmTime = 0;
+
 let seekRaf = null;
 let seekRefs = null;
 let placeRaf = null;
 let placeRefs = null;
-let lastHudTime = 0;
 let locationWatch = null;
 let coarseWatch = null;
 let cameraStream = null;
@@ -61,6 +65,8 @@ const live = {
   permission: null
 };
 
+/* ---------- storage ---------- */
+
 function loadHunts() {
   try {
     const raw = localStorage.getItem(STORE_KEY);
@@ -75,7 +81,23 @@ function saveHunts() {
   try {
     localStorage.setItem(STORE_KEY, JSON.stringify(hunts));
   } catch (error) {
-    /* private mode, quota: the hunt still lives for this visit */
+    /* the game still works for this visit */
+  }
+}
+
+function loadMuted() {
+  try {
+    return localStorage.getItem(STORE_KEY + '.muted') === '1';
+  } catch (error) {
+    return false;
+  }
+}
+
+function saveMuted() {
+  try {
+    localStorage.setItem(STORE_KEY + '.muted', muted ? '1' : '0');
+  } catch (error) {
+    /* speech is a bonus */
   }
 }
 
@@ -104,31 +126,17 @@ function isComplete(hunt) {
   return isReady(hunt) && foundCount(hunt) === hunt.clues.length && !!hunt.treasure.isOpened;
 }
 
-function statusText(hunt) {
-  if (isComplete(hunt)) return 'Found';
-  if (hunt.startedAt) return 'In progress';
-  if (isReady(hunt)) return 'Ready';
-  return 'Empty';
-}
-
-function subtitleText(hunt) {
-  const count = hunt.clues.length;
-  const word = count === 1 ? 'clue' : 'clues';
-  if (isComplete(hunt)) return 'Treasure found in ' + elapsedText(hunt.startedAt, hunt.finishedAt);
-  if (hunt.startedAt) return foundCount(hunt) + ' of ' + count + ' ' + word + ' found';
-  if (isReady(hunt)) return count + ' ' + word + ' · hidden by ' + hunt.hiderName;
-  return count + ' ' + word + ' hidden so far';
-}
-
-function elapsedText(start, end) {
-  if (!start) return '–';
-  const seconds = Math.max(0, Math.round(((end || Date.now()) - start) / 1000));
-  return Math.floor(seconds / 60) + 'm ' + (seconds % 60) + 's';
-}
-
-function accuracyText(accuracy) {
-  if (!accuracy || accuracy <= 0) return 'unknown';
-  return '± ' + Math.round(Math.max(1, accuracy)) + ' m';
+function resetHunt(hunt) {
+  hunt.clues.forEach(function (clue) {
+    clue.isFound = false;
+    clue.foundAt = null;
+  });
+  if (hunt.treasure) {
+    hunt.treasure.isOpened = false;
+    hunt.treasure.openedAt = null;
+  }
+  hunt.startedAt = null;
+  hunt.finishedAt = null;
 }
 
 function escapeHtml(value) {
@@ -137,9 +145,35 @@ function escapeHtml(value) {
   });
 }
 
-/* ---------- geo ---------- */
+function dotsMarkup(done, total) {
+  let markup = '';
+  for (let index = 0; index < total; index += 1) {
+    markup += '<span class="dot-big' + (index < done ? ' filled' : '') + '"></span>';
+  }
+  return markup;
+}
 
-const METERS_PER_DEGREE_LATITUDE = 111132;
+/* ---------- speech ---------- */
+
+function speak(text) {
+  if (muted || !text) return;
+  if (text === lastSaid) return;
+  lastSaid = text;
+
+  if (!('speechSynthesis' in window) || typeof window.SpeechSynthesisUtterance !== 'function') return;
+
+  try {
+    window.speechSynthesis.cancel();
+    const utterance = new window.SpeechSynthesisUtterance(text);
+    utterance.rate = 0.88;
+    utterance.pitch = 1.2;
+    window.speechSynthesis.speak(utterance);
+  } catch (error) {
+    /* a silent game is still a game */
+  }
+}
+
+/* ---------- geo ---------- */
 
 function metersPerDegreeLongitude(latitude) {
   return Math.max(1, 111320 * Math.cos(latitude * Math.PI / 180));
@@ -164,12 +198,6 @@ function bearingBetween(a, b) {
   return degrees;
 }
 
-function formattedDistance(meters) {
-  if (meters < 10) return meters.toFixed(1) + ' m';
-  if (meters < 1000) return Math.round(meters) + ' m';
-  return (meters / 1000).toFixed(1) + ' km';
-}
-
 function normalizeDegrees(degrees) {
   let value = degrees % 360;
   if (value > 180) value -= 360;
@@ -177,78 +205,24 @@ function normalizeDegrees(degrees) {
   return value;
 }
 
-const EYE_HEIGHT = 1.4;
-const MAX_AIM_DISTANCE = 12;
-
-/// The coordinate that many metres away from the hider, on that bearing.
-function coordinateAtDistance(distance, bearingDegrees) {
-  const radians = bearingDegrees * Math.PI / 180;
-  const east = Math.sin(radians) * distance;
-  const north = Math.cos(radians) * distance;
+function coordinateFrom(origin, north, east) {
   return {
-    lat: live.position.lat + north / METERS_PER_DEGREE_LATITUDE,
-    lon: live.position.lon + east / metersPerDegreeLongitude(live.position.lat)
+    lat: origin.lat + north / METERS_PER_DEGREE_LATITUDE,
+    lon: origin.lon + east / metersPerDegreeLongitude(origin.lat)
   };
 }
 
-/// Where the camera is aimed on the ground.
-///
-/// The phone tells us how far it is tilted down; eye height over the tangent of
-/// that angle is how far away the ground under the middle of the screen is. That
-/// is the same ground hit an AR engine would ray-cast, worked out from the tilt,
-/// so the hider points the camera at the spot and the clue is pinned there.
-function aimPlacement() {
-  if (!live.position || live.heading === null) return null;
+function coordinateAtDistance(distance, bearingDegrees) {
+  const radians = bearingDegrees * Math.PI / 180;
+  return coordinateFrom(live.position, Math.cos(radians) * distance, Math.sin(radians) * distance);
+}
 
-  const beta = live.pitch === null ? 70 : live.pitch;
-  let downAngle = 90 - beta;
-  let limited = false;
-
-  if (downAngle < 5) {
-    downAngle = 5;
-    limited = true;
-  }
-  if (downAngle > 80) downAngle = 80;
-
-  const reach = EYE_HEIGHT / Math.tan(downAngle * Math.PI / 180);
-  const distance = Math.min(MAX_AIM_DISTANCE, Math.max(0.7, reach));
-
-  return {
-    distance: distance,
-    limited: limited,
-    coordinate: coordinateAtDistance(distance, live.heading)
-  };
+function stepsText(meters) {
+  const steps = Math.max(1, Math.round(meters / 0.65));
+  return 'About ' + steps + (steps === 1 ? ' step' : ' steps') + ' away';
 }
 
 /* ---------- targets ---------- */
-
-function markerTargets(hunt) {
-  const list = hunt.clues
-    .filter(function (clue) { return !clue.isFound; })
-    .map(function (clue) {
-      return {
-        id: clue.id,
-        kind: 'clue',
-        emoji: clue.emoji,
-        lat: clue.lat,
-        lon: clue.lon,
-        accuracy: clue.accuracy
-      };
-    });
-
-  if (hunt.treasure && !hunt.treasure.isOpened) {
-    list.push({
-      id: hunt.treasure.id,
-      kind: 'treasure',
-      emoji: '🎁',
-      lat: hunt.treasure.lat,
-      lon: hunt.treasure.lon,
-      accuracy: hunt.treasure.accuracy
-    });
-  }
-
-  return list;
-}
 
 function remainingTargets(hunt) {
   const list = hunt.clues
@@ -258,9 +232,9 @@ function remainingTargets(hunt) {
         id: clue.id,
         kind: 'clue',
         emoji: clue.emoji,
+        word: clue.riddle,
         lat: clue.lat,
-        lon: clue.lon,
-        accuracy: clue.accuracy
+        lon: clue.lon
       };
     });
 
@@ -269,9 +243,9 @@ function remainingTargets(hunt) {
       id: hunt.treasure.id,
       kind: 'treasure',
       emoji: '🎁',
+      word: 'treasure',
       lat: hunt.treasure.lat,
-      lon: hunt.treasure.lon,
-      accuracy: hunt.treasure.accuracy
+      lon: hunt.treasure.lon
     });
   }
 
@@ -280,6 +254,7 @@ function remainingTargets(hunt) {
 
 function nearestTarget(targets, position) {
   if (!position || !targets.length) return null;
+
   let best = null;
   targets.forEach(function (target) {
     const distance = distanceBetween(position, target);
@@ -288,6 +263,20 @@ function nearestTarget(targets, position) {
     }
   });
   return best;
+}
+
+/// How warm the child is: 0 cold, 1 cool, 2 warm, 3 hot enough to tap.
+function warmth(distance, radius) {
+  if (distance <= radius) return 3;
+  if (distance <= Math.max(radius * 2.5, 25)) return 2;
+  if (distance <= 60) return 1;
+  return 0;
+}
+
+/// A loose fix gets a wider ring, so a coarse fix is still playable.
+function revealRadius(position) {
+  const accuracy = position && position.accuracy ? position.accuracy : 10;
+  return Math.max(12, Math.min(40, accuracy + 10));
 }
 
 /* ---------- sensors ---------- */
@@ -307,7 +296,7 @@ function requestOrientation() {
     DeviceOrientationEvent.requestPermission().then(function (response) {
       if (response === 'granted') start();
     }).catch(function () {
-      /* no compass: the distance readout still guides the seeker */
+      /* the distance ring still guides the child */
     });
   } else {
     start();
@@ -367,10 +356,9 @@ function onLocation(position) {
     accuracy: position.coords.accuracy
   };
   const now = Date.now();
-  const current = live.position;
 
   // A coarse fix must not throw away a sharp one that is still recent.
-  if (current && next.accuracy > current.accuracy + 20 && now - live.positionAt < 15000) {
+  if (live.position && next.accuracy > live.position.accuracy + 20 && now - live.positionAt < 15000) {
     return;
   }
 
@@ -385,7 +373,7 @@ function onLocationError(error) {
 
   if (code === 1) {
     live.locationState = 'denied';
-    live.locationError = 'Location was refused for this site.';
+    live.locationError = 'Location is off.';
     return;
   }
 
@@ -393,8 +381,6 @@ function onLocationError(error) {
 
   if (code === 3) {
     live.locationState = 'searching';
-    live.locationError = null;
-    // A timeout is not a refusal: restart the fine watch in a moment.
     if (locationWatch !== null) {
       navigator.geolocation.clearWatch(locationWatch);
       locationWatch = null;
@@ -406,11 +392,10 @@ function onLocationError(error) {
   }
 
   live.locationState = 'unavailable';
-  live.locationError = 'No position yet.';
 }
 
 function onCoarseError() {
-  /* the fine watch has the final say; the screens report what is happening */
+  /* the fine watch reports what matters */
 }
 
 function stopWatches() {
@@ -424,58 +409,6 @@ function stopWatches() {
     navigator.geolocation.clearWatch(coarseWatch);
     coarseWatch = null;
   }
-}
-
-function watchPermission() {
-  if (!navigator.permissions || !navigator.permissions.query) return;
-
-  navigator.permissions.query({ name: 'geolocation' }).then(function (status) {
-    live.permission = status.state;
-    status.onchange = function () {
-      live.permission = status.state;
-    };
-  }).catch(function () {
-    live.permission = 'unknown';
-  });
-}
-
-/// The one line to read out when something is stuck.
-function diagnosticsText() {
-  return 'v' + BUILD
-    + ' · https ' + (window.isSecureContext ? 'yes' : 'no')
-    + ' · in-app ' + (window.self !== window.top ? 'yes' : 'no')
-    + ' · gps ' + (navigator.geolocation ? 'yes' : 'no')
-    + ' · permission ' + (live.permission || 'unknown')
-    + ' · state ' + (live.locationState || 'starting')
-    + (live.position ? ' · fix ' + accuracyText(live.position.accuracy) : '');
-}
-
-/// What is standing between the page and a position, in plain words.
-function environmentProblem() {
-  if (window.isSecureContext === false) {
-    return 'This page is not on https, so the browser blocks location.';
-  }
-  if (window.self !== window.top) {
-    return 'This page is inside another app’s browser, which blocks location and the camera. Open the link in Safari on the phone.';
-  }
-  return '';
-}
-
-function locationMessage() {
-  if (!navigator.geolocation) return 'This browser has no location support.';
-  if (live.position) return 'Your spot is accurate to ' + accuracyText(live.position.accuracy) + '.';
-
-  const environment = environmentProblem();
-  if (environment) return environment;
-  if (live.locationState === 'denied') return 'Location is blocked for this site — tap to fix.';
-  if (live.locationState === 'unavailable') return 'No position yet — still trying.';
-  return 'Looking for your position…';
-}
-
-/// How close is close enough to open a clue: a loose fix gets a wider ring.
-function revealRadius(position) {
-  const accuracy = position && position.accuracy ? position.accuracy : 10;
-  return Math.max(12, Math.min(40, accuracy + 10));
 }
 
 function startCamera() {
@@ -518,85 +451,132 @@ function startSensors() {
   startCamera();
 }
 
-/* ---------- the seek maths ---------- */
+/// What is standing between the page and a position, in plain words.
+function environmentProblem() {
+  if (window.isSecureContext === false) {
+    return 'This page is not on https, so the browser blocks location.';
+  }
+  if (window.self !== window.top) {
+    return 'This page is inside another app’s browser, which blocks location and the camera. Open the link in Safari.';
+  }
+  return '';
+}
 
-function projectTarget(target) {
-  if (!live.position || live.heading === null || !seekRefs || !seekRefs.stage) return null;
+function watchPermission() {
+  if (!navigator.permissions || !navigator.permissions.query) return;
 
-  const rect = seekRefs.stage.getBoundingClientRect();
-  if (!rect.width || !rect.height) return null;
+  navigator.permissions.query({ name: 'geolocation' }).then(function (status) {
+    live.permission = status.state;
+    status.onchange = function () {
+      live.permission = status.state;
+    };
+  }).catch(function () {
+    live.permission = 'unknown';
+  });
+}
 
-  const distance = distanceBetween(live.position, target);
-  const bearing = bearingBetween(live.position, target);
-  const delta = normalizeDegrees(bearing - live.heading);
+function diagnosticsText() {
+  return 'v' + BUILD
+    + ' · https ' + (window.isSecureContext ? 'yes' : 'no')
+    + ' · in-app ' + (window.self !== window.top ? 'yes' : 'no')
+    + ' · gps ' + (navigator.geolocation ? 'yes' : 'no')
+    + ' · permission ' + (live.permission || 'unknown')
+    + ' · state ' + (live.locationState || 'starting');
+}
 
-  const verticalField = 64;
-  const horizontalField = 2 * Math.atan(
-    Math.tan(verticalField * Math.PI / 360) * (rect.width / rect.height)
-  ) * 180 / Math.PI;
+/* ---------- where the child is ---------- */
 
-  const pitch = (live.pitch === null ? 0 : live.pitch - 90);
-  const elevation = -Math.atan2(1.2, Math.max(distance, 1)) * 180 / Math.PI;
-  const pitchOffset = elevation - pitch;
+/// The real position, or — in a practice hunt with no GPS — a stand-in a few
+/// metres before the first picture, so the game can be played anywhere.
+function seekPosition() {
+  if (live.position) return live.position;
 
-  const x = (delta / (horizontalField / 2)) * (rect.width / 2);
-  const y = -(pitchOffset / (verticalField / 2)) * (rect.height / 2);
+  const hunt = state.huntId ? huntById(state.huntId) : null;
+  if (hunt && hunt.practiceOrigin) {
+    return {
+      lat: hunt.practiceOrigin.lat - 4 / METERS_PER_DEGREE_LATITUDE,
+      lon: hunt.practiceOrigin.lon,
+      accuracy: 4
+    };
+  }
 
-  const visible = Math.abs(delta) < (horizontalField / 2) + 10
-    && Math.abs(pitchOffset) < (verticalField / 2) + 10
-    && distance < 140;
+  return null;
+}
 
-  const scale = Math.min(1.5, Math.max(0.55, 1.35 - distance / 45));
+/// Where the camera is aimed on the ground, from the phone's tilt.
+function aimPlacement() {
+  if (!live.position || live.heading === null) return null;
 
-  return { x: x, y: y, distance: distance, bearing: bearing, visible: visible, scale: scale };
+  const beta = live.pitch === null ? 70 : live.pitch;
+  let downAngle = 90 - beta;
+  let limited = false;
+
+  if (downAngle < 5) {
+    downAngle = 5;
+    limited = true;
+  }
+  if (downAngle > 80) downAngle = 80;
+
+  const reach = EYE_HEIGHT / Math.tan(downAngle * Math.PI / 180);
+  const distance = Math.min(MAX_AIM_DISTANCE, Math.max(0.7, reach));
+
+  return {
+    distance: distance,
+    limited: limited,
+    coordinate: coordinateAtDistance(distance, live.heading)
+  };
+}
+
+/// With no position at all, a picture is laid on a small practice grid so the
+/// game can still be built and played. On the phone it goes on the spot.
+function practicePoint(hunt) {
+  if (!hunt.practiceOrigin) {
+    hunt.practiceOrigin = {
+      lat: live.position ? live.position.lat : PRACTICE_ORIGIN.lat,
+      lon: live.position ? live.position.lon : PRACTICE_ORIGIN.lon
+    };
+  }
+
+  const step = draft.kind === 'treasure' ? hunt.clues.length : hunt.clues.length;
+  return coordinateFrom(hunt.practiceOrigin, 2 + step * 2, step % 2 === 0 ? 0.7 : -0.7);
 }
 
 /* ---------- rendering ---------- */
 
 function render() {
   closeModal();
+  lastSaid = '';
+  lastTargetId = null;
+  lastWarmLevel = 0;
 
-  if (pageTimer) {
-    clearInterval(pageTimer);
-    pageTimer = null;
-  }
-
-  const needsCamera = state.screen === 'seek' || state.screen === 'place';
-  if (!needsCamera) {
-    stopSeekLoop();
-    stopPlaceLoop();
-    stopCamera();
-  }
+  if (state.screen !== 'seek') stopSeekLoop();
+  if (state.screen !== 'place') stopPlaceLoop();
+  if (state.screen !== 'seek' && state.screen !== 'place') stopCamera();
 
   const hunt = state.huntId ? huntById(state.huntId) : null;
 
   switch (state.screen) {
-    case 'home':
-      app.innerHTML = homeView();
-      break;
-    case 'create':
-      app.innerHTML = createView();
-      break;
-    case 'hunt':
-      app.innerHTML = hunt ? huntView(hunt) : homeView();
-      break;
-    case 'compose':
-      app.innerHTML = hunt ? composeView(hunt) : homeView();
+    case 'hide':
+      app.innerHTML = hunt ? hideView(hunt) : homeView();
       break;
     case 'place':
       app.innerHTML = placeView();
       break;
-    case 'handoff':
-      app.innerHTML = hunt ? handoffView(hunt) : homeView();
-      break;
     case 'seek':
       app.innerHTML = hunt ? seekView(hunt) : homeView();
       break;
-    case 'done':
-      app.innerHTML = hunt ? doneView(hunt) : homeView();
+    case 'found':
+      app.innerHTML = foundView();
+      break;
+    case 'finish':
+      app.innerHTML = finishView();
       break;
     default:
       app.innerHTML = homeView();
+  }
+
+  if (state.screen === 'hide' && hunt) {
+    speak('Hide the pictures. Tap one, then put it somewhere.');
   }
 
   if (state.screen === 'seek' && hunt) {
@@ -616,322 +596,161 @@ function render() {
 /* ---------- views ---------- */
 
 function homeView() {
-  const list = hunts.map(function (hunt) {
-    const emoji = isComplete(hunt) ? '💎' : (hunt.clues[0] ? hunt.clues[0].emoji : '🧭');
-    return '<button class="row" data-action="open-hunt" data-id="' + hunt.id + '">'
-      + '<span class="emoji-badge">' + escapeHtml(emoji) + '</span>'
-      + '<span class="row-text">'
-      + '<span class="row-title">' + escapeHtml(hunt.name) + '</span>'
-      + '<span class="row-sub">' + escapeHtml(subtitleText(hunt)) + '</span>'
-      + '</span>'
-      + '<span class="pill' + (isComplete(hunt) ? ' gold' : '') + '">' + escapeHtml(statusText(hunt)) + '</span>'
+  const ready = hunts.filter(function (hunt) { return isReady(hunt) && !isComplete(hunt); });
+  const cards = ready.length > 1
+    ? '<div class="hunt-cards">' + ready.map(function (hunt) {
+      const picture = hunt.clues[0] ? hunt.clues[0].emoji : '🎁';
+      return '<button class="hunt-card" data-action="play-hunt" data-id="' + hunt.id + '">'
+        + '<span class="hunt-card-picture">' + picture + '</span>'
+        + '<span class="dots">'
+        + dotsMarkup(foundCount(hunt), hunt.clues.length + 1)
+        + '</span>'
+        + '</button>';
+    }).join('') + '</div>'
+    : '';
+
+  return '<div class="screen home">'
+    + '<div class="scroll home-scroll">'
+    + '<div class="home-title">Treasure Hunt</div>'
+    + '<button class="big-btn find" data-action="find">'
+    + '<span class="big-btn-icon">🔍</span>Find it'
+    + '</button>'
+    + '<button class="big-btn hide" data-action="hide-new">'
+    + '<span class="big-btn-icon">🎁</span>Hide it'
+    + '</button>'
+    + cards
+    + '<div class="home-foot">'
+    + '<button class="mute" data-action="mute">' + (muted ? '🔇' : '🔊') + '</button>'
+    + '<span class="build">v' + BUILD + '</span>'
+    + '</div>'
+    + '</div>'
+    + '</div>';
+}
+
+function hideView(hunt) {
+  const hidden = hunt.clues.length + (hunt.treasure ? 1 : 0);
+  const pictures = PICTURES.map(function (picture) {
+    return '<button class="picture-tile" data-action="pick-picture"'
+      + ' data-emoji="' + picture.emoji + '" data-word="' + picture.word + '">'
+      + picture.emoji
       + '</button>';
   }).join('');
 
   return '<div class="screen">'
-    + '<div class="scroll">'
-    + '<div class="eyebrow"><span class="dot"></span>Treasure Hunt</div>'
-    + '<h1>Hide clues in the real world. Then hunt them with the camera.</h1>'
-    + '<button class="btn gold" data-action="create">Hide a new hunt</button>'
-    + '<button class="btn quiet" data-action="practice" style="margin-top:10px">Play a practice hunt — no GPS needed</button>'
-    + (hunts.length
-      ? '<div class="section-label">Your hunts</div>' + list
-      : emptyState())
-    + '<div class="build">Treasure Hunt v' + escapeHtml(BUILD) + '</div>'
-    + '</div>'
-    + '</div>';
-}
-
-function emptyState() {
-  return '<div class="panel" style="margin-top:22px">'
-    + '<h2>No hunts yet</h2>'
-    + '<p class="muted">One player hides a few clues — a riddle at the old oak, one under the bench — and a treasure at the end. Then hand the phone over and let the other player follow the camera.</p>'
-    + '<div class="steps">'
-    + '<span class="step"><b>1</b>Hide</span>'
-    + '<span class="step"><b>2</b>Hand over</span>'
-    + '<span class="step"><b>3</b>Seek</span>'
-    + '</div>'
-    + '</div>';
-}
-
-function createView() {
-  return '<div class="screen">'
     + '<div class="topbar">'
-    + '<button class="icon-btn" data-action="go-home">✕</button>'
-    + '<div class="topbar-title">New hunt</div>'
-    + '<span style="width:40px"></span>'
+    + '<button class="round-btn" data-action="go-home">‹</button>'
+    + '<div class="topbar-title">Hide</div>'
+    + '<span class="round-btn ghost"></span>'
     + '</div>'
     + '<div class="scroll">'
-    + '<h1 style="margin-top:6px">Name your hunt</h1>'
-    + '<label class="field-label" for="hunt-name">Hunt name</label>'
-    + '<input class="field" id="hunt-name" placeholder="Midnight Garden" autocomplete="off">'
-    + '<label class="field-label" for="hider-name">Who is hiding?</label>'
-    + '<input class="field" id="hider-name" placeholder="Your name" autocomplete="off">'
-    + '<div class="panel" style="margin-top:22px">'
-    + '<p class="muted">Next you stand at each spot, write a riddle, and pin it to your position. The treasure goes somewhere at the end.</p>'
-    + '</div>'
-    + '<button class="btn gold" data-action="create-submit">Start hiding</button>'
-    + '</div>'
-    + '</div>';
-}
-
-function huntView(hunt) {
-  const clueRows = hunt.clues.map(function (clue) {
-    return '<div class="row">'
-      + '<span class="emoji-badge">' + escapeHtml(clue.emoji) + '</span>'
-      + '<span class="row-text">'
-      + '<span class="row-title" style="font-weight:600;font-size:14px">' + escapeHtml(clue.riddle) + '</span>'
-      + '<span class="row-sub">' + (clue.isFound ? 'Found' : 'Pinned · ' + escapeHtml(accuracyText(clue.accuracy))) + '</span>'
-      + '</span>'
-      + '<button class="icon-btn" data-action="remove-clue" data-id="' + clue.id + '">✕</button>'
-      + '</div>';
-  }).join('');
-
-  const treasureRow = hunt.treasure
-    ? '<div class="row">'
-      + '<span class="emoji-badge">' + (hunt.treasure.isOpened ? '🎉' : '🎁') + '</span>'
-      + '<span class="row-text">'
-      + '<span class="row-title" style="font-weight:600;font-size:14px">'
-      + escapeHtml(hunt.treasure.message || 'The chest') + '</span>'
-      + '<span class="row-sub">' + (hunt.treasure.isOpened ? 'Opened' : 'Pinned · ' + escapeHtml(accuracyText(hunt.treasure.accuracy))) + '</span>'
-      + '</span>'
-      + '<button class="icon-btn" data-action="remove-treasure">✕</button>'
-      + '</div>'
-    : '<button class="btn quiet" data-action="compose-treasure">Hide the treasure</button>';
-
-  const footer = isComplete(hunt)
-    ? '<div class="footer">'
-      + '<button class="btn gold" data-action="start-hunt">Seek it again</button>'
-      + '</div>'
-    : '<div class="footer">'
-      + (isReady(hunt) ? '' : '<div class="hint">Needs a clue and the treasure first.</div>')
-      + '<button class="btn gold" data-action="start-hunt">Start the hunt</button>'
-      + '</div>';
-
-  return '<div class="screen">'
-    + '<div class="topbar">'
-    + '<button class="icon-btn" data-action="go-home">‹</button>'
-    + '<div class="topbar-title">' + escapeHtml(hunt.name) + '</div>'
-    + '<button class="icon-btn" data-action="delete-hunt">🗑</button>'
-    + '</div>'
-    + '<div class="scroll">'
-    + '<div class="panel">'
-    + '<div class="row" style="border:0;background:transparent;padding:0;margin:0">'
-    + '<span class="emoji-badge" style="width:52px;height:52px;font-size:26px">' + (isComplete(hunt) ? '💎' : '🧭') + '</span>'
-    + '<span class="row-text">'
-    + '<span class="row-title">' + escapeHtml(hunt.name) + '</span>'
-    + '<span class="row-sub">Hidden by ' + escapeHtml(hunt.hiderName) + '</span>'
-    + '</span>'
-    + '<span class="pill' + (isComplete(hunt) ? ' gold' : '') + '">' + escapeHtml(statusText(hunt)) + '</span>'
-    + '</div>'
-    + '<p class="muted" style="margin:14px 0 0">'
-    + (isComplete(hunt)
-      ? 'Finished in ' + escapeHtml(elapsedText(hunt.startedAt, hunt.finishedAt)) + ' with ' + foundCount(hunt) + ' of ' + hunt.clues.length + ' clues found.'
-      : 'Everything is pinned to a real place. When the seeker is ready, hand over the phone and press Start.')
-    + '</p>'
-    + '</div>'
-    + '<div class="section-label">Clues (' + foundCount(hunt) + '/' + hunt.clues.length + ')</div>'
-    + (hunt.clues.length ? clueRows : '<p class="muted">No clues yet.</p>')
-    + '<button class="btn quiet" data-action="compose-clue">Add a clue</button>'
-    + '<div class="section-label">Treasure</div>'
-    + treasureRow
-    + (isComplete(hunt)
-      ? '<button class="btn quiet" data-action="reset-progress" style="margin-top:16px">Reset progress</button>'
-      : '')
-    + '</div>'
-    + footer
-    + '</div>';
-}
-
-function composeView(hunt) {
-  const isTreasure = draft.kind === 'treasure';
-
-  const emojiGrid = isTreasure ? '' : '<div class="section-label">Pick a marker</div>'
-    + '<div class="emoji-grid">'
-    + EMOJIS.map(function (emoji) {
-      return '<button class="emoji-option' + (draft.emoji === emoji ? ' selected' : '')
-        + '" data-action="pick-emoji" data-emoji="' + emoji + '">' + emoji + '</button>';
-    }).join('')
-    + '</div>';
-
-  const field = isTreasure
-    ? '<label class="field-label" for="message">What is inside?</label>'
-      + '<textarea class="field" id="message" placeholder="A message for whoever gets here.">' + escapeHtml(draft.message) + '</textarea>'
-    : '<label class="field-label" for="riddle">Write the riddle</label>'
-      + '<textarea class="field" id="riddle" placeholder="What will they read when they get here?">' + escapeHtml(draft.riddle) + '</textarea>';
-
-  return '<div class="screen">'
-    + '<div class="topbar">'
-    + '<button class="icon-btn" data-action="back-to-hunt">✕</button>'
-    + '<div class="topbar-title">' + (isTreasure ? 'The treasure' : 'New clue') + '</div>'
-    + '<span style="width:40px"></span>'
-    + '</div>'
-    + '<div class="scroll">'
-    + (isTreasure
-      ? '<div class="row" style="border:0;background:transparent;padding:0;margin-bottom:6px">'
-        + '<span class="emoji-badge" style="width:56px;height:56px;font-size:30px">🎁</span>'
-        + '<span class="row-text"><span class="row-title">The end of the hunt</span>'
-        + '<span class="row-sub">A chest the seeker opens once every clue is found.</span></span>'
-        + '</div>'
-      : '')
-    + emojiGrid
-    + field
-    + '<p class="muted" style="margin-top:16px">Next you stand where the '
-    + (isTreasure ? 'chest' : 'clue') + ' should be and pin it to your position.</p>'
+    + '<div class="dots">' + dotsMarkup(hidden, 4) + '</div>'
+    + '<div class="kid-hint">Tap a picture, then put it somewhere.</div>'
+    + '<div class="picture-grid">' + pictures + '</div>'
+    + '<button class="big-btn treasure" data-action="pick-treasure">'
+    + '<span class="big-btn-icon">🎁</span>Hide the treasure'
+    + '</button>'
     + '</div>'
     + '<div class="footer">'
-    + '<button class="btn gold" data-action="next-place">Next: place it</button>'
+    + '<button class="big-btn go" data-action="start-find"' + (isReady(hunt) ? '' : ' disabled') + '>'
+    + '<span class="big-btn-icon">▶️</span>Let\'s find it!'
+    + '</button>'
     + '</div>'
     + '</div>';
 }
 
 function placeView() {
-  const isTreasure = draft.kind === 'treasure';
-  const glyph = isTreasure ? '🎁' : draft.emoji;
-
   return '<div class="seek">'
     + '<video id="camera" class="camera" playsinline muted autoplay></video>'
-    + '<div class="camera-hint" id="camera-hint">Camera is blocked in this browser — open this page in Safari. Aim with the compass, or place it at your feet.</div>'
-    + '<div class="stage">'
+    + '<div class="camera-hint" id="camera-hint">No camera here — tap the big button to put it at your feet.</div>'
+    + '<div class="stage" id="stage">'
     + '<div class="place-float" id="place-marker" style="opacity:0.4">'
     + '<span class="marker-glow"></span>'
-    + '<span class="place-float-glyph">' + escapeHtml(glyph) + '</span>'
+    + '<span class="place-float-glyph">' + escapeHtml(draft.emoji) + '</span>'
     + '</div>'
     + '</div>'
-    + '<div class="seek-top">'
-    + '<button class="icon-btn clear" data-action="back-to-compose">‹</button>'
-    + '<div class="seek-title">'
-    + '<div class="seek-name">' + (isTreasure ? 'Place the chest' : 'Place the clue') + '</div>'
-    + '<div class="seek-progress">Aim at the spot</div>'
+    + '<div class="topbar clean">'
+    + '<button class="round-btn" data-action="back-to-hide">‹</button>'
+    + '<div class="topbar-title">Put it here</div>'
+    + '<span class="round-btn ghost"></span>'
     + '</div>'
-    + '<span style="width:40px"></span>'
-    + '</div>'
-    + '<button class="sensor-banner" id="sensor-banner" data-action="sensor-help"></button>'
     + '<div class="seek-bottom">'
-    + '<div class="hud">'
-    + '<span class="emoji-badge">' + escapeHtml(glyph) + '</span>'
-    + '<span class="hud-text">'
-    + '<span class="hud-title">Point the camera at the spot</span>'
-    + '<span class="hud-distance" id="place-status">Finding your position…</span>'
-    + '</span>'
-    + '<button class="pill-btn" id="place-button" data-action="place-now">Place</button>'
-    + '</div>'
-    + '<button class="btn quiet" data-action="place-at-feet" style="margin-top:10px">Place at my feet</button>'
-    + '</div>'
-    + '</div>';
-}
-
-function handoffView(hunt) {
-  return '<div class="screen">'
-    + '<div class="centered">'
-    + '<div class="big-emoji">🤝</div>'
-    + '<h1 style="margin:0">Hand the phone over</h1>'
-    + '<p class="muted">' + escapeHtml(hunt.hiderName) + ' hid ' + hunt.clues.length + ' clues and a treasure out there. Give the phone to the seeker — they walk, look through the camera, and find them.</p>'
-    + '</div>'
-    + '<div class="footer">'
-    + '<button class="btn gold" data-action="begin-seek">I\'m the seeker — start</button>'
-    + '<button class="btn quiet" data-action="back-to-hunt">Not yet</button>'
+    + '<div class="place-line" id="place-status">Getting ready…</div>'
+    + '<button class="giant-btn" id="place-button" data-action="place-now">Put it here</button>'
+    + '<button class="quiet-line" data-action="place-at-feet">Put it at my feet</button>'
     + '</div>'
     + '</div>';
 }
 
 function seekView(hunt) {
-  const markers = markerTargets(hunt).map(function (target) {
-    const action = target.kind === 'treasure' ? 'open-treasure' : 'read-clue';
-    return '<button class="marker" data-marker="' + target.id + '" data-action="' + action + '"'
-      + ' data-id="' + target.id + '" style="opacity:0;pointer-events:none">'
-      + '<span class="marker-glow"></span>'
-      + '<span class="marker-glyph">' + escapeHtml(target.emoji) + '</span>'
-      + '<span class="marker-tag"></span>'
-      + '</button>';
-  }).join('');
+  const done = foundCount(hunt) + (hunt.treasure && hunt.treasure.isOpened ? 1 : 0);
+  const total = hunt.clues.length + 1;
 
   return '<div class="seek">'
     + '<video id="camera" class="camera" playsinline muted autoplay></video>'
-    + '<div class="stage" id="stage">'
-    + markers
-    + '<div class="needle-wrap" id="needle-wrap">'
-    + '<div class="needle-face">'
-    + '<div class="needle-arrow" id="needle">'
-    + '<svg viewBox="0 0 24 24" width="54" height="54" aria-hidden="true">'
-    + '<path d="M12 2.4 18.2 21 12 16.4 5.8 21 Z" fill="#f2c151"/>'
+    + '<div class="camera-hint" id="camera-hint">No camera here — follow the ring.</div>'
+    + '<div class="stage">'
+    + '<div class="kite" id="kite">'
+    + '<div class="kite-ring" id="kite-ring"></div>'
+    + '<div class="kite-arrow" id="kite-arrow">'
+    + '<svg viewBox="0 0 24 24" width="92" height="92" aria-hidden="true">'
+    + '<path d="M12 2.4 20 21 12 16.6 4 21 Z" fill="#f2c151"/>'
     + '</svg>'
     + '</div>'
-    + '<div class="needle-label" id="needle-distance">—</div>'
     + '</div>'
     + '</div>'
+    + '<div class="topbar clean">'
+    + '<button class="round-btn" data-action="go-home">‹</button>'
+    + '<div class="dots">' + dotsMarkup(done, total) + '</div>'
+    + '<span class="round-btn ghost"></span>'
     + '</div>'
-    + '<div class="seek-top">'
-    + '<button class="icon-btn clear" data-action="exit-seek">✕</button>'
-    + '<div class="seek-title">'
-    + '<div class="seek-name">' + escapeHtml(hunt.name) + '</div>'
-    + '<div class="seek-progress" id="seek-progress">' + foundCount(hunt) + ' of ' + hunt.clues.length + ' clues</div>'
-    + '</div>'
-    + '<span style="width:40px"></span>'
-    + '</div>'
-    + '<div class="camera-hint" id="camera-hint">Camera is blocked in this browser — open this page in Safari. The compass still works.</div>'
     + '<button class="sensor-banner" id="seek-banner" data-action="sensor-help"></button>'
     + '<div class="seek-bottom">'
-    + '<div class="hud">'
-    + '<span class="emoji-badge" id="hud-emoji">🧭</span>'
-    + '<span class="hud-text">'
-    + '<span class="hud-title" id="hud-title">Finding your position…</span>'
-    + '<span class="hud-distance" id="hud-distance">Location is needed to hunt</span>'
-    + '</span>'
-    + '<button class="pill-btn" id="hud-action" data-action="noop" style="display:none">Read</button>'
-    + '</div>'
+    + '<button class="collect" id="collect" data-action="collect">'
+    + '<span class="collect-picture" id="collect-picture">🧸</span>'
+    + '</button>'
     + '</div>'
     + '</div>';
 }
 
-function doneView(hunt) {
-  const message = hunt.treasure && hunt.treasure.message ? hunt.treasure.message : '';
-  return '<div class="screen">'
-    + '<div class="scroll" style="display:flex;flex-direction:column;justify-content:center">'
-    + '<div style="text-align:center"><div class="big-emoji">🎉</div></div>'
-    + '<h1 style="text-align:center;margin:6px 0 4px">Treasure found</h1>'
-    + '<p class="muted" style="text-align:center">' + escapeHtml(hunt.hiderName) + ' left it there for you.</p>'
-    + (message ? '<div class="panel" style="margin-top:22px"><div class="message">' + escapeHtml(message) + '</div></div>' : '')
-    + '<div class="panel" style="margin-top:12px"><div class="finish-stats">'
-    + '<div class="finish-stat"><span class="finish-value">' + foundCount(hunt) + '/' + hunt.clues.length + '</span><span class="finish-label">Clues</span></div>'
-    + '<div class="finish-stat"><span class="finish-value">' + escapeHtml(elapsedText(hunt.startedAt, hunt.finishedAt)) + '</span><span class="finish-label">Time</span></div>'
-    + '</div></div>'
-    + '<button class="btn gold" data-action="back-to-hunt" style="margin-top:22px">Done</button>'
-    + '</div>'
+function foundView() {
+  return '<div class="celebrate">'
+    + '<div class="celebrate-picture">' + escapeHtml(draft.emoji) + '</div>'
+    + '<div class="celebrate-title">You found it!</div>'
+    + '<button class="big-btn go" data-action="next">'
+    + '<span class="big-btn-icon">➜</span>Next'
+    + '</button>'
     + '</div>';
 }
 
-/* ---------- seek loop ---------- */
+function finishView() {
+  return '<div class="celebrate">'
+    + '<div class="celebrate-chest">🎁</div>'
+    + '<div class="celebrate-title">Treasure!</div>'
+    + '<div class="celebrate-sub">You found it all!</div>'
+    + '<button class="big-btn go" data-action="play-again">'
+    + '<span class="big-btn-icon">🔁</span>Again'
+    + '</button>'
+    + '<button class="big-btn quiet" data-action="go-home">'
+    + '<span class="big-btn-icon">🏠</span>Home'
+    + '</button>'
+    + '</div>';
+}
+
+/* ---------- the seek loop ---------- */
 
 function buildSeekRefs() {
-  const stage = document.getElementById('stage');
-  const markers = new Map();
-
-  if (stage) {
-    const elements = stage.querySelectorAll('[data-marker]');
-    Array.prototype.forEach.call(elements, function (element) {
-      markers.set(element.getAttribute('data-marker'), element);
-    });
-  }
-
   seekRefs = {
-    stage: stage,
-    markers: markers,
-    needleWrap: document.getElementById('needle-wrap'),
-    needle: document.getElementById('needle'),
-    needleDistance: document.getElementById('needle-distance'),
-    hudEmoji: document.getElementById('hud-emoji'),
-    hudTitle: document.getElementById('hud-title'),
-    hudDistance: document.getElementById('hud-distance'),
-    hudAction: document.getElementById('hud-action'),
-    seekProgress: document.getElementById('seek-progress'),
+    kite: document.getElementById('kite'),
+    ring: document.getElementById('kite-ring'),
+    arrow: document.getElementById('kite-arrow'),
+    collect: document.getElementById('collect'),
+    picture: document.getElementById('collect-picture'),
     banner: document.getElementById('seek-banner')
   };
 }
 
 function startSeekLoop() {
   stopSeekLoop();
-  lastHudTime = 0;
   const tick = function (time) {
     updateSeek(time);
     seekRaf = window.requestAnimationFrame(tick);
@@ -947,114 +766,74 @@ function stopSeekLoop() {
 }
 
 function updateSeek(time) {
-  if (state.screen !== 'seek' || !seekRefs || !seekRefs.stage) return;
+  if (state.screen !== 'seek' || !seekRefs) return;
 
   const hunt = huntById(state.huntId);
   if (!hunt) return;
 
-  const targets = remainingTargets(hunt);
   const position = seekPosition();
-
-  seekRefs.markers.forEach(function (element, id) {
-    const target = targets.find(function (item) { return item.id === id; });
-    if (!target) {
-      element.style.opacity = '0';
-      element.style.pointerEvents = 'none';
-      return;
-    }
-    const screen = projectTarget(target);
-    if (!screen || !screen.visible) {
-      element.style.opacity = '0';
-      element.style.pointerEvents = 'none';
-      return;
-    }
-    element.style.opacity = '1';
-    element.style.pointerEvents = 'auto';
-    element.style.transform = 'translate(' + screen.x.toFixed(1) + 'px,' + screen.y.toFixed(1) + 'px) scale(' + screen.scale.toFixed(2) + ')';
-  });
-
+  const targets = remainingTargets(hunt);
   const nearest = nearestTarget(targets, position);
 
-  if (seekRefs.needleWrap) {
-    const showNeedle = !!nearest && nearest.distance > 22;
-    seekRefs.needleWrap.classList.toggle('visible', showNeedle);
-    if (showNeedle && seekRefs.needle && live.heading !== null) {
-      const delta = normalizeDegrees(nearest.bearing - live.heading);
-      seekRefs.needle.style.transform = 'rotate(' + delta.toFixed(1) + 'deg)';
-      if (seekRefs.needleDistance) {
-        seekRefs.needleDistance.textContent = formattedDistance(nearest.distance);
-      }
+  if (seekRefs.banner) {
+    let message = '';
+    if (!position) {
+      message = 'No location yet — tap for help.';
+    } else if (live.heading === null && !hunt.practiceOrigin) {
+      message = 'Walk until the ring turns hot.';
+    } else if (!live.position && hunt.practiceOrigin) {
+      message = 'Practice game — no location here.';
     }
+    seekRefs.banner.textContent = message;
+    seekRefs.banner.classList.toggle('visible', message !== '');
   }
 
-  if (time - lastHudTime > 200) {
-    lastHudTime = time;
-    updateHud(hunt, nearest);
+  if (!nearest) return;
 
-    seekRefs.markers.forEach(function (element, id) {
-      const target = targets.find(function (item) { return item.id === id; });
-      const tag = element.querySelector('.marker-tag');
-      if (!tag) return;
-      tag.textContent = target && position ? formattedDistance(distanceBetween(position, target)) : '';
-    });
+  const radius = revealRadius(position);
+  const warm = warmth(nearest.distance, radius);
 
-    if (seekRefs.banner) {
-      let message = '';
-      if (!live.position) {
-        message = hunt.practiceOrigin
-          ? 'Practice hunt — no location here, so the start is stood in for you.'
-          : environmentProblem() || (live.locationState === 'denied'
-            ? 'Location is blocked for this site — tap for the fix.'
-            : 'No position yet — tap for help.');
-      } else if (live.heading === null) {
-        message = 'No compass here — walk until the distance drops, then tap Read.';
-      }
-      seekRefs.banner.textContent = message;
-      seekRefs.banner.classList.toggle('visible', message !== '');
-    }
+  if (seekRefs.picture) seekRefs.picture.textContent = nearest.target.emoji;
+
+  if (seekRefs.ring) {
+    seekRefs.ring.className = 'kite-ring warmth-' + warm;
   }
+
+  const showArrow = nearest.distance > radius;
+  if (seekRefs.kite) seekRefs.kite.classList.toggle('visible', showArrow);
+  if (seekRefs.arrow && live.heading !== null) {
+    seekRefs.arrow.style.transform = 'rotate(' + normalizeDegrees(nearest.bearing - live.heading).toFixed(1) + 'deg)';
+  }
+
+  if (seekRefs.collect) {
+    seekRefs.collect.classList.toggle('ready', nearest.distance <= radius);
+  }
+
+  if (lastTargetId !== nearest.target.id) {
+    lastTargetId = nearest.target.id;
+    lastWarmLevel = 0;
+    speak(nearest.target.kind === 'treasure'
+      ? 'Find the treasure'
+      : 'Find the ' + (nearest.target.word || 'picture'));
+  }
+
+  if (warm >= 2 && lastWarmLevel < 2 && time - lastWarmTime > 2000) {
+    lastWarmTime = time;
+    speak('Warmer');
+  }
+  if (warm === 3 && lastWarmLevel < 3) {
+    speak('Hot! Tap it!');
+  }
+  lastWarmLevel = warm;
 }
 
-function updateHud(hunt, nearest) {
-  if (!seekRefs) return;
-  const action = seekRefs.hudAction;
-  const titleEl = seekRefs.hudTitle;
-  const distanceEl = seekRefs.hudDistance;
-  const emojiEl = seekRefs.hudEmoji;
-  if (!action || !titleEl || !distanceEl || !emojiEl) return;
-
-  const position = seekPosition();
-  if (!nearest) {
-    emojiEl.textContent = '🧭';
-    titleEl.textContent = position ? 'Nothing left to find' : 'Finding your position…';
-    distanceEl.textContent = position ? 'Every clue is found' : 'Location is needed to hunt';
-    action.style.display = 'none';
-    return;
-  }
-
-  const target = nearest.target;
-  emojiEl.textContent = target.kind === 'treasure' ? '🎁' : target.emoji;
-  titleEl.textContent = target.kind === 'treasure'
-    ? 'The treasure'
-    : 'Clue ' + (foundCount(hunt) + 1) + ' of ' + hunt.clues.length;
-  distanceEl.textContent = formattedDistance(nearest.distance) + ' away';
-
-  const reachable = nearest.distance <= revealRadius(position);
-  action.style.display = 'grid';
-  action.style.opacity = reachable ? '1' : '0.35';
-  action.textContent = target.kind === 'treasure' ? 'Open' : 'Read';
-  action.dataset.action = target.kind === 'treasure' ? 'open-treasure' : 'read-clue';
-  action.dataset.id = target.id;
-}
-
-/* ---------- placing with the camera ---------- */
+/* ---------- the place loop ---------- */
 
 function buildPlaceRefs() {
   placeRefs = {
     marker: document.getElementById('place-marker'),
     status: document.getElementById('place-status'),
-    button: document.getElementById('place-button'),
-    banner: document.getElementById('sensor-banner')
+    button: document.getElementById('place-button')
   };
 }
 
@@ -1078,103 +857,44 @@ function updatePlace() {
   if (state.screen !== 'place' || !placeRefs) return;
 
   const aim = aimPlacement();
-  const marker = placeRefs.marker;
   const statusEl = placeRefs.status;
   const button = placeRefs.button;
-  const banner = placeRefs.banner;
 
-  if (marker) {
+  if (placeRefs.marker) {
     if (aim) {
-      const scale = Math.min(1.45, Math.max(0.55, 1.6 - aim.distance / 9));
-      marker.style.opacity = '1';
-      marker.style.transform = 'scale(' + scale.toFixed(2) + ')';
+      const scale = Math.min(1.6, Math.max(0.7, 1.7 - aim.distance / 8));
+      placeRefs.marker.style.opacity = '1';
+      placeRefs.marker.style.transform = 'scale(' + scale.toFixed(2) + ')';
     } else {
-      marker.style.opacity = '0.4';
+      placeRefs.marker.style.opacity = '0.5';
     }
   }
 
   if (statusEl) {
     if (!navigator.geolocation) {
-      statusEl.textContent = 'This browser has no location support.';
+      statusEl.textContent = 'No location here';
     } else if (!live.position) {
-      statusEl.textContent = locationMessage();
+      statusEl.textContent = 'Looking for your position…';
     } else if (live.heading === null) {
-      statusEl.textContent = 'No compass here — Place drops it at your feet.';
+      statusEl.textContent = 'Put it at your feet';
     } else if (aim) {
-      statusEl.textContent = (aim.limited ? 'Far ahead · ' : '') + aim.distance.toFixed(1) + ' m away · '
-        + accuracyText(live.position.accuracy);
+      statusEl.textContent = stepsText(aim.distance);
     }
-  }
-
-  if (banner) {
-    let message = '';
-    if (!live.position) {
-      message = 'No position yet — tap Place for the fix, or lay a practice trail.';
-    } else if (live.heading === null) {
-      message = 'Motion is off, so there is no aim — Place will drop it at your feet.';
-    }
-    banner.textContent = message;
-    banner.classList.toggle('visible', message !== '');
   }
 
   if (button) {
     button.disabled = false;
-    button.textContent = !live.position ? 'Place' : (aim ? 'Place' : 'At my feet');
+    button.textContent = live.position ? (aim ? 'Put it here' : 'Put it at my feet') : 'Put it here';
   }
 }
 
-/* ---------- modal ---------- */
+/* ---------- placing ---------- */
 
-function openModal(html) {
-  modalEl.innerHTML = html;
-  modalEl.classList.remove('hidden');
-}
-
-function closeModal() {
-  modalEl.innerHTML = '';
-  modalEl.classList.add('hidden');
-}
-
-/* ---------- actions ---------- */
-
-function createHunt() {
-  const nameEl = document.getElementById('hunt-name');
-  const hiderEl = document.getElementById('hider-name');
-  const name = (nameEl ? nameEl.value : '').trim() || 'Untitled hunt';
-  const hider = (hiderEl ? hiderEl.value : '').trim() || 'the hider';
-
-  const hunt = {
-    id: uid(),
-    name: name,
-    hiderName: hider,
-    createdAt: Date.now(),
-    startedAt: null,
-    finishedAt: null,
-    clues: [],
-    treasure: null
-  };
-
-  hunts.unshift(hunt);
-  saveHunts();
-  state.huntId = hunt.id;
-  state.screen = 'hunt';
-  render();
-}
-
-function startDraft(kind) {
-  draft.kind = kind;
-  draft.emoji = kind === 'treasure' ? '🎁' : '🗝️';
-  draft.riddle = '';
-  draft.message = '';
-  state.screen = 'compose';
-  render();
-}
-
-function placeDraft(useAim) {
+function placeDraft() {
   const hunt = huntById(state.huntId);
   if (!hunt) return;
 
-  const aim = live.position && useAim ? aimPlacement() : null;
+  const aim = live.position ? aimPlacement() : null;
   const practice = !live.position;
   const coordinate = practice
     ? practicePoint(hunt)
@@ -1184,7 +904,7 @@ function placeDraft(useAim) {
   if (draft.kind === 'treasure') {
     hunt.treasure = {
       id: uid(),
-      message: draft.message.trim(),
+      message: '',
       lat: coordinate.lat,
       lon: coordinate.lon,
       accuracy: accuracy,
@@ -1195,7 +915,7 @@ function placeDraft(useAim) {
     hunt.clues.push({
       id: uid(),
       emoji: draft.emoji,
-      riddle: draft.riddle.trim() || 'No riddle — just find it.',
+      riddle: draft.word,
       lat: coordinate.lat,
       lon: coordinate.lon,
       accuracy: accuracy,
@@ -1205,198 +925,35 @@ function placeDraft(useAim) {
   }
 
   saveHunts();
-  state.screen = 'hunt';
+  state.screen = 'hide';
   render();
+  speak('Nice!');
 }
 
-function beginSeek() {
-  const hunt = huntById(state.huntId);
-  if (!hunt) return;
-
-  if (!hunt.startedAt) {
-    hunt.startedAt = Date.now();
-    saveHunts();
-  }
-
-  state.screen = 'seek';
-  render();
-  startSensors();
-}
-
-function exitSeek() {
-  stopSeekLoop();
-  stopCamera();
-  state.screen = 'hunt';
-  render();
-}
-
-function withinReach(target) {
-  const position = seekPosition();
-  if (!position) return false;
-  return distanceBetween(position, target) <= revealRadius(position);
-}
-
-function refreshSeekProgress() {
-  if (!seekRefs || !seekRefs.seekProgress) return;
-  const hunt = huntById(state.huntId);
-  if (!hunt) return;
-  seekRefs.seekProgress.textContent = foundCount(hunt) + ' of ' + hunt.clues.length + ' clues';
-}
-
-function openClue(id) {
-  const hunt = huntById(state.huntId);
-  if (!hunt) return;
-
-  const clue = hunt.clues.find(function (item) { return item.id === id; });
-  if (!clue || clue.isFound) return;
-  if (!withinReach(clue)) return;
-
-  openModal('<div class="sheet">'
-    + '<div class="sheet-emoji">' + escapeHtml(clue.emoji) + '</div>'
-    + '<div class="sheet-eyebrow">A clue</div>'
-    + '<p class="sheet-riddle">' + escapeHtml(clue.riddle) + '</p>'
-    + '<button class="btn gold" data-action="found-clue" data-id="' + clue.id + '">I found this one</button>'
-    + '<button class="btn quiet" data-action="close-modal">Not yet</button>'
-    + '</div>');
-}
-
-function markFound(id) {
-  const hunt = huntById(state.huntId);
-  if (!hunt) return;
-
-  const clue = hunt.clues.find(function (item) { return item.id === id; });
-  if (clue && !clue.isFound) {
-    clue.isFound = true;
-    clue.foundAt = Date.now();
-    saveHunts();
-  }
-
-  closeModal();
-
-  if (seekRefs && seekRefs.markers.has(id)) {
-    const element = seekRefs.markers.get(id);
-    if (element) element.remove();
-    seekRefs.markers.delete(id);
-  }
-
-  refreshSeekProgress();
-}
-
-function openTreasure() {
-  const hunt = huntById(state.huntId);
-  if (!hunt || !hunt.treasure) return;
-  if (!withinReach(hunt.treasure)) return;
-
-  hunt.treasure.isOpened = true;
-  hunt.treasure.openedAt = Date.now();
-  hunt.finishedAt = Date.now();
-  saveHunts();
-
-  const marker = seekRefs && seekRefs.markers.get(hunt.treasure.id);
-  if (marker) marker.querySelector('.marker-glyph').textContent = '🎉';
-
-  window.setTimeout(function () {
-    if (state.screen !== 'seek') return;
-    stopSeekLoop();
-    stopCamera();
-    state.screen = 'done';
-    render();
-  }, 1400);
-}
-
-function deleteHunt() {
-  const hunt = huntById(state.huntId);
-  if (!hunt) return;
-  if (!window.confirm('Delete ' + hunt.name + '?')) return;
-
-  const index = hunts.findIndex(function (item) { return item.id === hunt.id });
-  hunts.splice(index, 1);
-  saveHunts();
-  state.huntId = null;
-  state.screen = 'home';
-  render();
-}
-
-function removeClue(id) {
-  const hunt = huntById(state.huntId);
-  if (!hunt) return;
-  hunt.clues = hunt.clues.filter(function (clue) { return clue.id !== id; });
-  saveHunts();
-  render();
-}
-
-function removeTreasure() {
-  const hunt = huntById(state.huntId);
-  if (!hunt) return;
-  hunt.treasure = null;
-  hunt.finishedAt = null;
-  saveHunts();
-  render();
-}
-
-function resetProgress() {
-  const hunt = huntById(state.huntId);
-  if (!hunt) return;
-
-  hunt.clues.forEach(function (clue) {
-    clue.isFound = false;
-    clue.foundAt = null;
-  });
-  if (hunt.treasure) {
-    hunt.treasure.isOpened = false;
-    hunt.treasure.openedAt = null;
-  }
-  hunt.startedAt = null;
-  hunt.finishedAt = null;
-  saveHunts();
-  render();
-}
-
-/* ---------- never a dead tap ---------- */
-
-/// The place button always does something: aim if it can, feet if it cannot,
-/// help if there is no position at all.
 function placeFromScreen() {
   if (live.position) {
-    placeDraft(true);
+    placeDraft();
     return;
   }
   openNoFixSheet();
 }
 
-/// No position yet: the honest choice between the fix and a practice trail.
 function openNoFixSheet() {
   const environment = environmentProblem();
   const body = environment || (live.locationState === 'denied'
-    ? 'Safari has refused location for this site. Tap the aA button → Website Settings → Location → Allow, then reload. Also check Settings → Privacy & Security → Location Services → Safari Websites.'
-    : 'Still looking for a fix — indoors it can take a minute. A practice trail needs no GPS: it lays the clues out on a small grid so you can play the whole game here.');
+    ? 'Location is off for this site. In Safari: aA → Website Settings → Location → Allow, then reload. A practice game needs no location at all.'
+    : 'Still looking for a position — indoors it can take a minute. A practice game needs no location at all.');
 
   openModal('<div class="sheet">'
     + '<div class="sheet-emoji">📍</div>'
-    + '<div class="sheet-eyebrow">No position yet</div>'
+    + '<div class="sheet-eyebrow">No location yet</div>'
     + '<p class="sheet-riddle" style="font-size:17px;font-weight:500">' + escapeHtml(body) + '</p>'
     + '<div class="diagnostics">' + escapeHtml(diagnosticsText()) + '</div>'
-    + '<button class="btn gold" data-action="practice-place">Lay a practice trail</button>'
+    + '<button class="btn gold" data-action="practice-place">Put it here anyway</button>'
     + '<button class="btn quiet" data-action="retry-sensors">Try again</button>'
     + '<button class="btn quiet" data-action="reload-page">Reload the page</button>'
     + '<button class="btn quiet" data-action="close-modal">Close</button>'
     + '</div>');
-}
-
-const PRACTICE_ORIGIN = { lat: 51.5007, lon: -0.1246 };
-
-/// With no position at all, a clue is laid on a small practice grid so the game
-/// can still be built and played through here. On the phone it goes on the spot.
-function practicePoint(hunt) {
-  if (!hunt.practiceOrigin) {
-    hunt.practiceOrigin = {
-      lat: live.position ? live.position.lat : PRACTICE_ORIGIN.lat,
-      lon: live.position ? live.position.lon : PRACTICE_ORIGIN.lon
-    };
-  }
-
-  const step = hunt.clues.length;
-  return coordinateFrom(hunt.practiceOrigin, 2 + step * 2, step % 2 === 0 ? 0.7 : -0.7);
 }
 
 function openSensorHelp() {
@@ -1411,13 +968,11 @@ function openSensorHelp() {
     title = 'Open it in Safari';
     body = environment;
   } else if (noLocation) {
-    title = denied ? 'Location is blocked' : 'Location is not here yet';
-    body = denied
-      ? 'Safari has refused location for this site. Tap the aA button, open Website Settings, set Location to Allow, then reload the page. Also check Settings → Privacy & Security → Location Services → Safari Websites is on.'
-      : 'Treasure Hunt needs your position to pin a clue and to measure the distance. In Safari: aA → Website Settings → Location → Allow, and check Settings → Privacy & Security → Location Services → Safari Websites. Indoors it can take a minute to find a fix.';
+    title = denied ? 'Location is blocked' : 'No location yet';
+    body = 'The game needs your position to know how far away a picture is. In Safari: aA → Website Settings → Location → Allow, then reload; also Settings → Privacy & Security → Location Services → Safari Websites.';
   } else {
-    title = 'Motion is off';
-    body = 'The compass needs motion access. Reload the page and tap Allow when Safari asks. Without it the hunt still works: walk until the distance drops, then tap Read.';
+    title = 'No compass';
+    body = 'Without the compass there is no arrow, but the ring still turns hot as you get close — walk until it is red, then tap the picture.';
   }
 
   openModal('<div class="sheet">'
@@ -1433,7 +988,6 @@ function openSensorHelp() {
 
 function retrySensors() {
   closeModal();
-
   stopWatches();
   live.locationError = null;
   live.locationState = null;
@@ -1442,51 +996,72 @@ function retrySensors() {
   startCamera();
 }
 
-function openMissingSheet(hunt) {
-  const needsClue = hunt.clues.length === 0;
-  const needsTreasure = !hunt.treasure;
-  const line = needsClue
-    ? 'Hide one clue first — a riddle pinned to a real spot.'
-    : needsTreasure
-      ? 'Now hide the treasure — the chest at the end of the trail.'
-      : 'Both are ready.';
+/* ---------- modal ---------- */
 
-  openModal('<div class="sheet">'
-    + '<div class="sheet-emoji">🧭</div>'
-    + '<div class="sheet-eyebrow">Almost there</div>'
-    + '<p class="sheet-riddle" style="font-size:17px;font-weight:500">' + escapeHtml(line) + '</p>'
-    + '<button class="btn gold" data-action="' + (needsClue ? 'compose-clue' : 'compose-treasure') + '">'
-    + (needsClue ? 'Add a clue' : 'Hide the treasure') + '</button>'
-    + '<button class="btn quiet" data-action="close-modal">Close</button>'
-    + '</div>');
+function openModal(html) {
+  modalEl.innerHTML = html;
+  modalEl.classList.remove('hidden');
 }
 
-function startHunt() {
-  const hunt = huntById(state.huntId);
-  if (!hunt) return;
+function closeModal() {
+  modalEl.innerHTML = '';
+  modalEl.classList.add('hidden');
+}
 
-  if (!isReady(hunt)) {
-    openMissingSheet(hunt);
-    return;
-  }
+/* ---------- the two big buttons ---------- */
 
-  state.screen = 'handoff';
+function hideNew() {
+  const hunt = {
+    id: uid(),
+    name: 'My hunt',
+    hiderName: 'grown-up',
+    createdAt: Date.now(),
+    startedAt: null,
+    finishedAt: null,
+    clues: [],
+    treasure: null
+  };
+
+  hunts.unshift(hunt);
+  saveHunts();
+  state.huntId = hunt.id;
+  state.screen = 'hide';
+  requestOrientation();
+  startLocation();
   render();
 }
 
-/* ---------- practice hunt ---------- */
+function find() {
+  const ready = hunts.filter(function (hunt) { return isReady(hunt); });
+  if (!ready.length) {
+    createPracticeHunt();
+    return;
+  }
 
-/// A ready-made hunt, laid out from where the hider is standing (or a fixed
-/// spot when there is no GPS), so the whole game can be played in one go.
+  const open = ready.filter(function (hunt) { return !isComplete(hunt); });
+  startFinding(open.length ? open[0] : ready[0]);
+}
+
+function startFinding(hunt) {
+  if (!hunt) return;
+  state.huntId = hunt.id;
+  if (isComplete(hunt)) resetHunt(hunt);
+  if (!hunt.startedAt) hunt.startedAt = Date.now();
+  saveHunts();
+  state.screen = 'seek';
+  render();
+  startSensors();
+}
+
 function createPracticeHunt() {
   const origin = live.position
     ? { lat: live.position.lat, lon: live.position.lon }
-    : { lat: 51.5007, lon: -0.1246 };
+    : { lat: PRACTICE_ORIGIN.lat, lon: PRACTICE_ORIGIN.lon };
 
   const samples = [
-    { emoji: '🗝️', riddle: 'Where the roots of the old oak split the paving.', north: 2, east: 0.6 },
-    { emoji: '📜', riddle: 'Under the bench that looks at the water.', north: 4, east: 1.4 },
-    { emoji: '🪙', riddle: 'Count the steps to the blue door.', north: 6, east: 0.3 }
+    { emoji: '🧸', word: 'teddy', north: 2, east: 0.6 },
+    { emoji: '⚽️', word: 'ball', north: 4, east: 1.4 },
+    { emoji: '🍎', word: 'apple', north: 6, east: 0.3 }
   ];
 
   const clues = samples.map(function (sample) {
@@ -1494,7 +1069,7 @@ function createPracticeHunt() {
     return {
       id: uid(),
       emoji: sample.emoji,
-      riddle: sample.riddle,
+      riddle: sample.word,
       lat: point.lat,
       lon: point.lon,
       accuracy: 5,
@@ -1503,21 +1078,21 @@ function createPracticeHunt() {
     };
   });
 
-  const chestPoint = coordinateFrom(origin, 7, 0.9);
+  const chest = coordinateFrom(origin, 7, 0.9);
 
   const hunt = {
     id: uid(),
-    name: 'Practice hunt',
-    hiderName: 'practice',
+    name: 'Practice game',
+    hiderName: 'grown-up',
     createdAt: Date.now(),
     startedAt: null,
     finishedAt: null,
     clues: clues,
     treasure: {
       id: uid(),
-      message: 'You followed it all the way. That was the whole game.',
-      lat: chestPoint.lat,
-      lon: chestPoint.lon,
+      message: '',
+      lat: chest.lat,
+      lon: chest.lon,
       accuracy: 5,
       isOpened: false,
       openedAt: null
@@ -1527,57 +1102,170 @@ function createPracticeHunt() {
 
   hunts.unshift(hunt);
   saveHunts();
-  state.huntId = hunt.id;
-  state.screen = 'hunt';
+  startFinding(hunt);
+}
 
-  requestOrientation();
-  startLocation();
+function collect() {
+  const hunt = huntById(state.huntId);
+  if (!hunt) return;
+
+  const position = seekPosition();
+  const nearest = nearestTarget(remainingTargets(hunt), position);
+
+  if (!nearest) return;
+
+  if (nearest.distance > revealRadius(position)) {
+    speak('Walk closer!');
+    return;
+  }
+
+  if (nearest.target.kind === 'treasure') {
+    hunt.treasure.isOpened = true;
+    hunt.treasure.openedAt = Date.now();
+    hunt.finishedAt = Date.now();
+    saveHunts();
+    state.screen = 'finish';
+    render();
+    speak('Treasure! You found it all!');
+    return;
+  }
+
+  const clue = hunt.clues.find(function (item) { return item.id === nearest.target.id; });
+  if (clue && !clue.isFound) {
+    clue.isFound = true;
+    clue.foundAt = Date.now();
+    saveHunts();
+  }
+
+  draft.emoji = nearest.target.emoji;
+  draft.word = clue ? clue.riddle : '';
+  state.screen = 'found';
+  render();
+  speak('You found it!');
+}
+
+function nextFromFound() {
+  const hunt = huntById(state.huntId);
+  if (!hunt) {
+    state.screen = 'home';
+    render();
+    return;
+  }
+
+  if (isComplete(hunt)) {
+    state.screen = 'finish';
+    render();
+    speak('Treasure! You found it all!');
+    return;
+  }
+
+  state.screen = 'seek';
   render();
 }
 
-/// The seeker's position: the real one, or — in a practice hunt with no GPS —
-/// a stand-in a few metres before the first clue, so the loop can be played.
-function seekPosition() {
-  if (live.position) return live.position;
-
-  const hunt = state.huntId ? huntById(state.huntId) : null;
-  if (hunt && hunt.practiceOrigin) {
-    return {
-      lat: hunt.practiceOrigin.lat - 4 / METERS_PER_DEGREE_LATITUDE,
-      lon: hunt.practiceOrigin.lon,
-      accuracy: 4
-    };
+function playAgain() {
+  const hunt = huntById(state.huntId);
+  if (!hunt) {
+    state.screen = 'home';
+    render();
+    return;
   }
 
-  return null;
+  resetHunt(hunt);
+  hunt.startedAt = Date.now();
+  saveHunts();
+  state.screen = 'seek';
+  render();
+  speak('Again!');
 }
 
-function coordinateFrom(origin, north, east) {
-  return {
-    lat: origin.lat + north / METERS_PER_DEGREE_LATITUDE,
-    lon: origin.lon + east / metersPerDegreeLongitude(origin.lat)
-  };
-}
+/* ---------- actions ---------- */
 
 function handleAction(action, dataset) {
   switch (action) {
+    case 'find':
+      find();
+      break;
+
+    case 'hide-new':
+      hideNew();
+      break;
+
+    case 'play-hunt':
+      if (!dataset.id) return;
+      startFinding(huntById(dataset.id) || null);
+      break;
+
+    case 'pick-picture':
+      draft.kind = 'picture';
+      draft.emoji = dataset.emoji || '🧸';
+      draft.word = dataset.word || 'picture';
+      state.screen = 'place';
+      render();
+      break;
+
+    case 'pick-treasure':
+      draft.kind = 'treasure';
+      draft.emoji = '🎁';
+      draft.word = 'treasure';
+      state.screen = 'place';
+      render();
+      break;
+
+    case 'back-to-hide':
+      state.screen = 'hide';
+      render();
+      break;
+
+    case 'place-now':
+      placeFromScreen();
+      break;
+
+    case 'place-at-feet':
+      if (!live.position) {
+        openNoFixSheet();
+        break;
+      }
+      placeDraft();
+      break;
+
+    case 'practice-place':
+      draft.kind = draft.kind || 'picture';
+      placeDraft();
+      break;
+
+    case 'start-find':
+      if (state.huntId) startFinding(huntById(state.huntId) || null);
+      break;
+
+    case 'collect':
+      collect();
+      break;
+
+    case 'next':
+      nextFromFound();
+      break;
+
+    case 'play-again':
+      playAgain();
+      break;
+
     case 'go-home':
+      stopSeekLoop();
+      stopPlaceLoop();
+      stopCamera();
       state.screen = 'home';
       state.huntId = null;
       render();
       break;
 
-    case 'create':
-      state.screen = 'create';
+    case 'mute':
+      muted = !muted;
+      saveMuted();
+      if (muted) {
+        try { window.speechSynthesis.cancel(); } catch (error) { /* nothing to cancel */ }
+      }
       render();
-      break;
-
-    case 'practice':
-      createPracticeHunt();
-      break;
-
-    case 'start-hunt':
-      startHunt();
       break;
 
     case 'sensor-help':
@@ -1592,104 +1280,8 @@ function handleAction(action, dataset) {
       window.location.reload();
       break;
 
-    case 'practice-place':
-      placeDraft(false);
-      break;
-
-    case 'create-submit':
-      createHunt();
-      break;
-
-    case 'open-hunt':
-      if (!dataset.id) return;
-      state.huntId = dataset.id;
-      state.screen = 'hunt';
-      render();
-      break;
-
-    case 'back-to-hunt':
-      state.screen = 'hunt';
-      render();
-      break;
-
-    case 'delete-hunt':
-      deleteHunt();
-      break;
-
-    case 'compose-clue':
-      startDraft('clue');
-      break;
-
-    case 'compose-treasure':
-      startDraft('treasure');
-      break;
-
-    case 'pick-emoji':
-      draft.emoji = dataset.emoji || '🗝️';
-      render();
-      break;
-
-    case 'next-place':
-      state.screen = 'place';
-      render();
-      break;
-
-    case 'back-to-compose':
-      state.screen = 'compose';
-      render();
-      break;
-
-    case 'place-now':
-      placeFromScreen();
-      break;
-
-    case 'place-at-feet':
-      if (!live.position) {
-        openSensorHelp();
-        break;
-      }
-      placeDraft(false);
-      break;
-
-    case 'handoff':
-      state.screen = 'handoff';
-      render();
-      break;
-
-    case 'begin-seek':
-      beginSeek();
-      break;
-
-    case 'exit-seek':
-      exitSeek();
-      break;
-
-    case 'read-clue':
-      openClue(dataset.id);
-      break;
-
-    case 'open-treasure':
-      openTreasure();
-      break;
-
-    case 'found-clue':
-      markFound(dataset.id);
-      break;
-
     case 'close-modal':
       closeModal();
-      break;
-
-    case 'remove-clue':
-      removeClue(dataset.id);
-      break;
-
-    case 'remove-treasure':
-      removeTreasure();
-      break;
-
-    case 'reset-progress':
-      resetProgress();
       break;
 
     default:
@@ -1707,17 +1299,13 @@ document.addEventListener('click', function (event) {
   if (!target) return;
 
   const action = target.getAttribute('data-action');
-  if (!action || action === 'noop') return;
+  if (!action) return;
 
   handleAction(action, {
     id: target.getAttribute('data-id'),
-    emoji: target.getAttribute('data-emoji')
+    emoji: target.getAttribute('data-emoji'),
+    word: target.getAttribute('data-word')
   });
-});
-
-document.addEventListener('input', function (event) {
-  if (event.target.id === 'riddle') draft.riddle = event.target.value;
-  if (event.target.id === 'message') draft.message = event.target.value;
 });
 
 modalEl.addEventListener('click', function (event) {
