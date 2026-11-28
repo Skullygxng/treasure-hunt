@@ -14,7 +14,7 @@
    ============================================================ */
 
 const STORE_KEY = 'treasure-hunt.kids.v1';
-const BUILD = '8';
+const BUILD = '9';
 
 const METERS_PER_DEGREE_LATITUDE = 111132;
 const EYE_HEIGHT = 1.4;
@@ -702,25 +702,18 @@ function placeView() {
 function seekView(hunt) {
   const done = foundCount(hunt) + (hunt.treasure && hunt.treasure.isOpened ? 1 : 0);
   const total = hunt.clues.length + 1;
-  const practice = !!hunt.practiceOrigin && !live.position;
-
-  const kiteOpen = practice
-    ? '<button class="kite" id="kite" data-action="practice-walk">'
-    : '<div class="kite" id="kite">';
-  const kiteClose = practice ? '</button>' : '</div>';
 
   return '<div class="seek">'
     + '<video id="camera" class="camera" playsinline muted autoplay></video>'
-    + '<div class="camera-hint" id="camera-hint">No camera here — follow the ring.</div>'
+    + '<div class="camera-hint" id="camera-hint">No camera here — follow the colours.</div>'
     + '<div class="stage">'
-    + kiteOpen
-    + '<div class="kite-ring" id="kite-ring"></div>'
+    + '<div class="kite" id="kite">'
     + '<div class="kite-arrow" id="kite-arrow">'
-    + '<svg viewBox="0 0 24 24" width="92" height="92" aria-hidden="true">'
+    + '<svg viewBox="0 0 24 24" width="120" height="120" aria-hidden="true">'
     + '<path d="M12 2.4 20 21 12 16.6 4 21 Z" fill="#f2c151"/>'
     + '</svg>'
     + '</div>'
-    + kiteClose
+    + '</div>'
     + '</div>'
     + '<div class="topbar clean">'
     + '<button class="round-btn" data-action="go-home">‹</button>'
@@ -766,7 +759,6 @@ function finishView() {
 function buildSeekRefs() {
   seekRefs = {
     kite: document.getElementById('kite'),
-    ring: document.getElementById('kite-ring'),
     arrow: document.getElementById('kite-arrow'),
     collect: document.getElementById('collect'),
     picture: document.getElementById('collect-picture'),
@@ -804,7 +796,7 @@ function updateSeek(time) {
   if (seekRefs.banner) {
     let message = '';
     if (hunt.practiceOrigin && !live.position) {
-      message = 'Practice game — tap the ring to walk closer.';
+      message = 'Practice game — tap the picture to walk closer.';
     } else if (!position) {
       message = 'No location yet — a grown-up can tap here.';
     }
@@ -819,28 +811,24 @@ function updateSeek(time) {
 
   if (seekRefs.picture) seekRefs.picture.textContent = nearest.target.emoji;
 
-  // The ring is always there, so the child can watch it grow hot.
-  if (seekRefs.kite) seekRefs.kite.classList.add('visible');
-  if (seekRefs.ring) seekRefs.ring.className = 'kite-ring warmth-' + warm;
+  // The picture at the bottom carries the warm/cold colour, so nothing covers
+  // the view above it.
+  if (seekRefs.collect) {
+    const close = nearest.distance <= radius;
+    seekRefs.collect.className = 'collect warmth-' + warm + (close ? ' ready' : '');
+  }
 
   // The arrow only turns when the compass knows north; otherwise it stays hidden
   // rather than lying about the way.
   const showArrow = live.heading !== null && nearest.distance > radius;
-  if (seekRefs.arrow) {
-    seekRefs.arrow.style.display = showArrow ? 'grid' : 'none';
-    if (showArrow) {
-      const turn = normalizeDegrees(nearest.bearing - live.heading);
-      seekRefs.arrow.style.transform = 'rotate(' + turn.toFixed(1) + 'deg)';
-    }
+  if (seekRefs.kite) seekRefs.kite.classList.toggle('visible', showArrow);
+  if (seekRefs.arrow && showArrow) {
+    const turn = normalizeDegrees(nearest.bearing - live.heading);
+    seekRefs.arrow.style.transform = 'rotate(' + turn.toFixed(1) + 'deg)';
   }
 
   if (seekRefs.compass) {
     seekRefs.compass.classList.toggle('visible', live.heading === null);
-  }
-
-  if (seekRefs.collect) {
-    const close = nearest.distance <= radius;
-    seekRefs.collect.className = 'collect warmth-' + warm + (close ? ' ready' : '');
   }
 
   if (lastTargetId !== nearest.target.id) {
@@ -1294,12 +1282,6 @@ function handleAction(action, dataset) {
       startFinding(hunt);
       break;
     }
-
-    case 'practice-walk':
-      if (live.position) break;
-      practiceWalk = Math.min(14, practiceWalk + 4);
-      speak('Warmer');
-      break;
 
     case 'collect':
       collect();
